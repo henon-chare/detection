@@ -2,10 +2,12 @@ import asyncio
 import os
 import math
 import re
+import socket
 import time
+from contextlib import closing
 from dataclasses import dataclass
-from typing import Dict, List, Optional
-from urllib.parse import urljoin, urlparse
+from typing import Callable, Dict, List, Optional
+from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 
@@ -20,10 +22,29 @@ class PayloadTemplate:
     method: str = "GET"
 
 
+@dataclass(frozen=True)
+class ParsedAccessLog:
+    raw_line: str
+    remote_host: str
+    method: str
+    request_target: str
+    protocol: str
+    status_code: int
+    bytes_sent: Optional[int]
+    referer: Optional[str] = None
+    user_agent: Optional[str] = None
+
+
 class DetectionEngine:
     _shared_system = None
     _model_ready: Optional[bool] = None
     _model_error: Optional[str] = None
+    _access_log_pattern = re.compile(
+        r'(?P<remote_host>\S+)\s+\S+\s+\S+\s+\[(?P<timestamp>[^\]]+)\]\s+'
+        r'"(?P<method>[A-Z]+)\s+(?P<request_target>[^"]*?)\s+(?P<protocol>[^"]+)"\s+'
+        r'(?P<status>\d{3})\s+(?P<size>\S+)'
+        r'(?:\s+"(?P<referer>[^"]*)"\s+"(?P<user_agent>[^"]*)")?'
+    )
 
     def __init__(self):
         self.scanner = WebsiteScanner()
@@ -229,6 +250,121 @@ class DetectionEngine:
             "is_malicious": prediction["is_malicious"],
         }
 
+    def parse_access_log_line(self, log_line: str) -> Optional[ParsedAccessLog]:
+        text = (log_line or "").strip()
+        if not text:
+            return None
+
+        match = self._access_log_pattern.match(text)
+        if not match:
+            return None
+
+        request_target = (match.group("request_target") or "").strip()
+        if request_target.startswith(("http://", "https://")):
+            parsed_target = urlparse(request_target)
+            request_target = parsed_target.path or "/"
+            if parsed_target.query:
+                request_target = f"{request_target}?{parsed_target.query}"
+
+        size_value = match.group("size")
+        bytes_sent = None if size_value in {None, "-", ""} else int(size_value)
+
+        return ParsedAccessLog(
+            raw_line=text,
+            remote_host=match.group("remote_host"),
+            method=match.group("method"),
+            request_target=request_target or "/",
+            protocol=match.group("protocol"),
+            status_code=int(match.group("status")),
+            bytes_sent=bytes_sent,
+            referer=match.group("referer"),
+            user_agent=match.group("user_agent"),
+        )
+
+    def analyze_log_line(self, base_url: str, log_line: str) -> Optional[Dict]:
+        parsed = self.parse_access_log_line(log_line)
+        if not parsed:
+            return None
+
+        normalized_target = self._normalize_target(base_url)
+        self._ensure_model_loaded()
+
+        if self._is_internal_test_traffic(parsed):
+            return {
+                "parsed": parsed,
+                "prediction": None,
+                "finding": None,
+                "ignored": True,
+                "ignored_reason": "internal_test_traffic",
+            }
+
+        ml = self._predict_request(normalized_target, parsed.request_target)
+
+        if not self._is_suspicious_log_event(parsed, ml):
+            return {
+                "parsed": parsed,
+                "prediction": ml,
+                "finding": None,
+                "ignored": False,
+            }
+
+        detected_owasp = self._owasp_from_log_event(parsed, ml)
+        severity = self._severity_from_log_event(parsed, ml)
+        location = urljoin(normalized_target.rstrip("/") + "/", parsed.request_target.lstrip("/"))
+        evidence = [
+            f"Source={parsed.remote_host}",
+            f"Method={parsed.method}",
+            f"Status={parsed.status_code}",
+        ]
+        if ml:
+            evidence.append(f"ML={ml['label']} ({ml['confidence']}%)")
+        evidence.append(f"Raw={parsed.raw_line[:500]}")
+
+        description = (
+            f"Live Apache traffic matched the {detected_owasp} detection profile while streaming from the monitored VM. "
+            f"The request `{parsed.request_target}` returned HTTP {parsed.status_code} and should be reviewed against the application logs."
+        )
+
+        title_suffix = detected_owasp.split("-", 1)[-1] if "-" in detected_owasp else detected_owasp
+        confidence = 55
+        if ml:
+            confidence = max(confidence, int(ml.get("confidence", 55)))
+        if parsed.status_code >= 500:
+            confidence = max(confidence, 80)
+
+        finding = {
+            "owasp": detected_owasp,
+            "severity": severity,
+            "title": f"Live Traffic Flagged: {title_suffix}",
+            "description": description,
+            "evidence": " | ".join(evidence),
+            "location": location,
+            "remediation": self._remediation_for_owasp(detected_owasp),
+            "confidence": min(confidence, 99),
+        }
+
+        return {
+            "parsed": parsed,
+            "prediction": ml,
+            "finding": finding,
+            "ignored": False,
+        }
+
+    def analyze_saved_log_file(self, base_url: str, log_file_path: str, start_position: int = 0) -> Dict:
+        results: List[Dict] = []
+        if not os.path.exists(log_file_path):
+            return {"results": results, "next_position": start_position}
+
+        with open(log_file_path, "r", encoding="utf-8", errors="ignore") as handle:
+            handle.seek(start_position)
+            for raw_line in handle:
+                analyzed = self.analyze_log_line(base_url, raw_line.rstrip("\n"))
+                if analyzed:
+                    results.append(analyzed)
+            next_position = handle.tell()
+
+        return {"results": results, "next_position": next_position}
+
     def _heuristic_prediction(self, request_target: str) -> Dict:
         text = (request_target or "").lower()
         if any(token in text for token in ["union select", "<script", "alert(", " onerror", "../", ".env"]):
@@ -240,6 +376,85 @@ class DetectionEngine:
         if any(token in text for token in [".env", "debug", "config", "token"]):
             return {"label_id": 5, "label": "A05-SecurityMisconfiguration", "confidence": 58.0}
         return {"label_id": 0, "label": "Benign", "confidence": 70.0}
+
+    def _is_internal_test_traffic(self, parsed: ParsedAccessLog) -> bool:
+        user_agent = (parsed.user_agent or "").lower()
+        request_target = (parsed.request_target or "").lower()
+        decoded_target = unquote(request_target)
+
+        if "python-requests" not in user_agent:
+            return False
+
+        for payload in self.payloads:
+            expected_suffix = f"{payload.path}{payload.payload}".lower()
+            if request_target.endswith(expected_suffix) or decoded_target.endswith(expected_suffix):
+                return True
+
+        known_internal_targets = {
+            "/search?q=' or '1'='1",
+            "/search?q=<script>alert(1)</script>",
+            "/proxy?url=http://127.0.0.1:80",
+            "/.env",
+            "/admin",
+            "/debug?trace=true",
+        }
+        return any(
+            request_target.endswith(target) or decoded_target.endswith(target)
+            for target in known_internal_targets
+        )
+
+    def _is_suspicious_log_event(self, parsed: ParsedAccessLog, ml: Optional[Dict]) -> bool:
+        text = (parsed.request_target or "").lower()
+        attack_markers = [
+            "union select",
+            "<script",
+            "alert(",
+            "onerror=",
+            "../",
+            "..%2f",
+            "%3cscript",
+            "' or '1'='1",
+            "\" or \"1\"=\"1",
+            "/admin",
+            "/debug",
+            ".env",
+            "trace=true",
+            "cmd=",
+            "exec=",
+            "url=http://127.0.0.1",
+            "url=http://localhost",
+            "metadata",
+        ]
+        if any(marker in text for marker in attack_markers):
+            return True
+        if ml and ml.get("label") != "Benign" and ml.get("confidence", 0) >= 65:
+            return True
+        if parsed.status_code >= 500 and ml and ml.get("label") != "Benign":
+            return True
+        return False
+
+    def _owasp_from_log_event(self, parsed: ParsedAccessLog, ml: Optional[Dict]) -> str:
+        if ml and ml.get("label") and ml["label"] != "Benign":
+            return ml["label"]
+
+        text = (parsed.request_target or "").lower()
+        if any(token in text for token in ["union select", "<script", "alert(", "onerror=", "' or '1'='1"]):
+            return "A03-Injection"
+        if any(token in text for token in ["url=http://127.0.0.1", "url=http://localhost", "metadata"]):
+            return "A10-ServerSideRequestForgery"
+        if any(token in text for token in ["/admin", "role=admin"]):
+            return "A01-BrokenAccessControl"
+        if any(token in text for token in [".env", "/debug", "trace=true", "config"]):
+            return "A05-SecurityMisconfiguration"
+        return "A09-SecurityLoggingMonitoringFailures"
+
+    def _severity_from_log_event(self, parsed: ParsedAccessLog, ml: Optional[Dict]) -> str:
+        confidence = ml.get("confidence", 0) if ml else 0
+        if parsed.status_code >= 500 or confidence >= 90:
+            return "critical"
+        if confidence >= 75:
+            return "high"
+        return "warning"
 
     def _is_suspicious_response(self, payload: PayloadTemplate, ml: Optional[Dict], response, response_error: Optional[str]) -> bool:
         request_target = f"{payload.path}{payload.payload}"
@@ -384,6 +599,185 @@ class DetectionEngine:
             "A10-ServerSideRequestForgery": "Block outbound requests to internal networks and validate destination allowlists on proxy-style features.",
         }
         return mapping.get(owasp, "Review the affected component and apply the relevant OWASP mitigation guidance.")
+
+
+class LiveLogReceiver:
+    def __init__(
+        self,
+        detection_engine: DetectionEngine,
+        target_url: str,
+        host: str = "0.0.0.0",
+        port: int = 9999,
+        log_output_path: Optional[str] = None,
+    ):
+        self.detection_engine = detection_engine
+        self.target_url = target_url
+        self.host = host
+        self.port = port
+        default_log_dir = os.path.join(os.path.dirname(__file__), "detection", "live_logs")
+        os.makedirs(default_log_dir, exist_ok=True)
+        safe_target = re.sub(r"[^a-zA-Z0-9._-]+", "_", urlparse(target_url).netloc or target_url or "target").strip("_") or "target"
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        self.log_output_path = log_output_path or os.path.join(default_log_dir, f"{safe_target}_{self.port}_{timestamp}.log")
+        output_dir = os.path.dirname(self.log_output_path)
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+
+    def serve(
+        self,
+        should_stop=None,
+        progress_callback: Optional[Callable[[str, str], None]] = None,
+        event_callback: Optional[Callable[[Dict], None]] = None,
+        line_callback: Optional[Callable[[str], None]] = None,
+    ) -> Dict:
+        target_url = self.detection_engine._normalize_target(self.target_url)
+        self.detection_engine._ensure_model_loaded()
+        metrics = {
+            "mode": "live_log_stream",
+            "target": target_url,
+            "listen_host": self.host,
+            "listen_port": self.port,
+            "connection_count": 0,
+            "log_lines_received": 0,
+            "requests_parsed": 0,
+            "ignored_internal_test_requests": 0,
+            "suspicious_events": 0,
+            "saved_log_path": self.log_output_path,
+            "file_read_position": 0,
+            "model_enabled": bool(DetectionEngine._model_ready),
+            "model_source": "model.py" if DetectionEngine._model_ready else "heuristic-fallback",
+            "model_error": DetectionEngine._model_error,
+            "started_at": time.time(),
+        }
+
+        def progress(step: str, message: str) -> None:
+            if progress_callback:
+                progress_callback(step, message)
+
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind((self.host, self.port))
+            server.listen(1)
+            server.settimeout(1.0)
+            progress("listening", f"Listening for VM log stream on {self.host}:{self.port} and saving to {self.log_output_path}")
+
+            while not self._stop_requested(should_stop):
+                try:
+                    conn, addr = server.accept()
+                except socket.timeout:
+                    continue
+
+                metrics["connection_count"] += 1
+                progress("connected", f"Connected to VM sender at {addr[0]}:{addr[1]}")
+
+                with closing(conn):
+                    conn.settimeout(1.0)
+                    buffer = ""
+                    while not self._stop_requested(should_stop):
+                        try:
+                            payload = conn.recv(4096)
+                        except socket.timeout:
+                            continue
+
+                        if not payload:
+                            progress("disconnected", "VM sender disconnected")
+                            break
+
+                        buffer += payload.decode(errors="ignore")
+                        while "\n" in buffer:
+                            raw_line, buffer = buffer.split("\n", 1)
+                            self._save_and_process_stream_line(
+                                raw_line,
+                                metrics,
+                                event_callback,
+                                line_callback,
+                            )
+
+                    if buffer.strip():
+                        self._save_and_process_stream_line(
+                            buffer.strip(),
+                            metrics,
+                            event_callback,
+                            line_callback,
+                        )
+                        buffer = ""
+
+                if metrics["connection_count"] > 0:
+                    break
+
+        metrics["duration_seconds"] = round(time.time() - metrics["started_at"], 2)
+        metrics.pop("started_at", None)
+        if self._stop_requested(should_stop):
+            progress("stopped", "Live detection listener stopped")
+            metrics["status"] = "stopped"
+        else:
+            progress("complete", "Live detection listener finished")
+            metrics["status"] = "completed"
+        return metrics
+
+    def _save_and_process_stream_line(
+        self,
+        raw_line: str,
+        metrics: Dict,
+        event_callback: Optional[Callable[[Dict], None]],
+        line_callback: Optional[Callable[[str], None]],
+    ) -> None:
+        if not raw_line.strip():
+            return
+
+        metrics["log_lines_received"] += 1
+        output_dir = os.path.dirname(self.log_output_path)
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+        with open(self.log_output_path, "a", encoding="utf-8", errors="ignore") as handle:
+            handle.write(raw_line.rstrip("\n") + "\n")
+
+        if line_callback:
+            line_callback(raw_line)
+
+        analyzed_batch = self.detection_engine.analyze_saved_log_file(
+            self.target_url,
+            self.log_output_path,
+            start_position=metrics.get("file_read_position", 0),
+        )
+        metrics["file_read_position"] = analyzed_batch["next_position"]
+
+        for result in analyzed_batch["results"]:
+            self._consume_processed_result(result, metrics, event_callback)
+
+    def _consume_processed_result(self, result: Dict, metrics: Dict, event_callback: Optional[Callable[[Dict], None]]) -> None:
+        if not result or not result.get("parsed"):
+            return
+
+        metrics["requests_parsed"] += 1
+        parsed = result["parsed"]
+        metrics["last_request_target"] = parsed.request_target
+        metrics["last_status_code"] = parsed.status_code
+        metrics["last_source_ip"] = parsed.remote_host
+
+        if result.get("ignored"):
+            metrics["ignored_internal_test_requests"] = metrics.get("ignored_internal_test_requests", 0) + 1
+            return
+
+        if not result.get("finding"):
+            return
+
+        metrics["suspicious_events"] += 1
+        prediction = result.get("prediction") or {}
+        metrics["last_detected_label"] = prediction.get("label", result["finding"]["owasp"])
+
+        if event_callback:
+            event_callback(result)
+
+    def _stop_requested(self, should_stop) -> bool:
+        if should_stop is None:
+            return False
+        if callable(should_stop):
+            return bool(should_stop())
+        is_set = getattr(should_stop, "is_set", None)
+        if callable(is_set):
+            return bool(is_set())
+        return bool(should_stop)
 
 
 def calculate_entropy(value: str) -> float:

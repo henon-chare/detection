@@ -111,6 +111,13 @@ class IncidentHistoryResponse(BaseModel):
         from_attributes = True
 
 
+class LiveDetectionStartRequest(BaseModel):
+    target_url: str
+    listen_host: str = "0.0.0.0"
+    listen_port: int = 9999
+    log_output_path: Optional[str] = None
+
+
 def _incident_clean_domain(target_url: str) -> str:
     return (urlparse(target_url).hostname or target_url or "").strip().lower()
 
@@ -358,6 +365,9 @@ ensure_runtime_schema_updates()
 
 # ================= FASTAPI APP =================
 app = FastAPI()
+
+LIVE_DETECTION_JOBS: Dict[int, Dict[str, Any]] = {}
+LIVE_DETECTION_LOCK = threading.Lock()
 
 app.add_middleware(
     CORSMiddleware,
@@ -1349,7 +1359,7 @@ async def download_global_monitoring_report(data: GlobalReportRequest, current_u
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 # ... existing imports ...
-from detection import DetectionEngine
+from detection import DetectionEngine, LiveLogReceiver
 from models import DetectionScan, DetectionFinding
 # ... existing code ...
 
@@ -1455,6 +1465,262 @@ async def start_detection_scan(
         "findings": [],
     }
 
+
+@app.post("/detection/live/start")
+def start_live_detection(
+    payload: LiveDetectionStartRequest,
+    current_user: User = Depends(auth.get_current_user),
+    db: Session = Depends(get_db)
+):
+    target_url = (payload.target_url or "").strip()
+    if not target_url:
+        raise HTTPException(status_code=400, detail="Target URL required")
+    if not target_url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Target URL must start with http:// or https://")
+    if payload.listen_port < 1 or payload.listen_port > 65535:
+        raise HTTPException(status_code=400, detail="listen_port must be between 1 and 65535")
+    receiver_preview = LiveLogReceiver(
+        DetectionEngine(),
+        target_url,
+        host=payload.listen_host,
+        port=payload.listen_port,
+        log_output_path=payload.log_output_path,
+    )
+    effective_log_output_path = receiver_preview.log_output_path
+
+    new_scan = DetectionScan(
+        user_id=current_user.id,
+        target_url=target_url,
+        status="listening",
+        policy_note=f"Preparing live receiver on {payload.listen_host}:{payload.listen_port}",
+        summary_json=json.dumps({
+            "mode": "live_log_stream",
+            "listen_host": payload.listen_host,
+            "listen_port": payload.listen_port,
+            "log_lines_received": 0,
+            "requests_parsed": 0,
+            "suspicious_events": 0,
+            "saved_log_path": effective_log_output_path,
+        }),
+        metrics_json=json.dumps({
+            "mode": "live_log_stream",
+            "listen_host": payload.listen_host,
+            "listen_port": payload.listen_port,
+            "log_lines_received": 0,
+            "requests_parsed": 0,
+            "suspicious_events": 0,
+            "saved_log_path": effective_log_output_path,
+        }),
+    )
+    db.add(new_scan)
+    db.commit()
+    db.refresh(new_scan)
+
+    scan_id = new_scan.id
+    stop_event = threading.Event()
+
+    def run_live_job(scan_id: int, target_url: str, listen_host: str, listen_port: int) -> None:
+        task_db = SessionLocal()
+        detection_engine = DetectionEngine()
+        receiver = LiveLogReceiver(
+            detection_engine,
+            target_url,
+            host=listen_host,
+            port=listen_port,
+            log_output_path=effective_log_output_path,
+        )
+        step_trace = []
+        metrics = {
+            "mode": "live_log_stream",
+            "listen_host": listen_host,
+            "listen_port": listen_port,
+            "log_lines_received": 0,
+            "requests_parsed": 0,
+            "suspicious_events": 0,
+            "saved_log_path": receiver.log_output_path,
+            "ml_predictions": [],
+        }
+
+        def persist_scan(stored_scan: DetectionScan) -> None:
+            stored_scan.summary_json = json.dumps(metrics)
+            stored_scan.metrics_json = json.dumps(metrics)
+            stored_scan.step_trace_json = json.dumps(step_trace)
+
+        def update_progress(step: str, message: str) -> None:
+            step_trace.append({"step": step, "message": message, "time": datetime.utcnow().isoformat()})
+            stored_scan = task_db.query(DetectionScan).filter(DetectionScan.id == scan_id).first()
+            if stored_scan:
+                if step == "listening":
+                    stored_scan.status = "listening"
+                elif step == "connected":
+                    stored_scan.status = "running"
+                elif step in {"complete", "stopped", "disconnected"} and stored_scan.status != "failed":
+                    stored_scan.status = "completed" if step != "stopped" else "stopped"
+                stored_scan.policy_note = message
+                persist_scan(stored_scan)
+                task_db.commit()
+
+        def persist_finding(result: Dict[str, Any]) -> None:
+            stored_scan = task_db.query(DetectionScan).filter(DetectionScan.id == scan_id).first()
+            if not stored_scan:
+                return
+
+            parsed = result["parsed"]
+            finding = result["finding"]
+            prediction = result.get("prediction") or {}
+            existing = task_db.query(DetectionFinding).filter(
+                DetectionFinding.scan_id == scan_id,
+                DetectionFinding.owasp == finding["owasp"],
+                DetectionFinding.location == finding["location"],
+                DetectionFinding.evidence == finding["evidence"],
+            ).first()
+            if not existing:
+                task_db.add(DetectionFinding(
+                    scan_id=scan_id,
+                    owasp=finding["owasp"],
+                    severity=finding["severity"],
+                    title=finding["title"],
+                    description=finding["description"],
+                    evidence=finding["evidence"],
+                    location=finding["location"],
+                    remediation=finding["remediation"],
+                    confidence=finding["confidence"],
+                ))
+
+            metrics["log_lines_received"] = metrics.get("log_lines_received", 0) + 1
+            metrics["requests_parsed"] = metrics.get("requests_parsed", 0) + 1
+            metrics["suspicious_events"] = metrics.get("suspicious_events", 0) + 1
+            metrics["last_request_target"] = parsed.request_target
+            metrics["last_source_ip"] = parsed.remote_host
+            metrics["last_status_code"] = parsed.status_code
+            metrics["last_detected_label"] = prediction.get("label", finding["owasp"])
+            metrics["ml_predictions"] = metrics.get("ml_predictions", [])
+            if prediction:
+                metrics["ml_predictions"].append({
+                    "label_id": prediction.get("label_id"),
+                    "label": prediction.get("label"),
+                    "confidence": prediction.get("confidence"),
+                    "request_text": prediction.get("request_text") or parsed.request_target,
+                    "is_malicious": prediction.get("is_malicious", True),
+                    "source_ip": parsed.remote_host,
+                    "status_code": parsed.status_code,
+                })
+                metrics["ml_predictions"] = metrics["ml_predictions"][-50:]
+            metrics["findings_by_severity"] = metrics.get("findings_by_severity", {})
+            severity = finding["severity"].lower()
+            metrics["findings_by_severity"][severity] = metrics["findings_by_severity"].get(severity, 0) + 1
+            stored_scan.risk_score = min(
+                100,
+                stored_scan.risk_score + {"critical": 25, "high": 15, "warning": 8, "info": 4}.get(severity, 4),
+            )
+            stored_scan.status = "running"
+            stored_scan.policy_note = f"Flagged {finding['owasp']} from {parsed.remote_host} on {parsed.request_target}"
+            stored_scan.owasp_catalog_json = json.dumps(sorted({
+                row[0]
+                for row in task_db.query(DetectionFinding.owasp).filter(DetectionFinding.scan_id == scan_id).all()
+            } | {finding["owasp"]}))
+            persist_scan(stored_scan)
+            task_db.commit()
+
+        try:
+            update_progress("queued", "Live detection session queued")
+
+            def on_event(result: Dict[str, Any]) -> None:
+                persist_finding(result)
+
+            final_metrics = receiver.serve(
+                should_stop=stop_event,
+                progress_callback=update_progress,
+                event_callback=on_event,
+            )
+
+            stored_scan = task_db.query(DetectionScan).filter(DetectionScan.id == scan_id).first()
+            if stored_scan:
+                metrics.update(final_metrics)
+                stored_scan.status = final_metrics.get("status", "completed")
+                stored_scan.policy_note = (
+                    "Live detection listener stopped"
+                    if stored_scan.status == "stopped"
+                    else "Live detection session completed"
+                )
+                persist_scan(stored_scan)
+                task_db.commit()
+        except Exception as e:
+            print(f"[LIVE DETECTION ERROR] {e}")
+            task_db.rollback()
+            stored_scan = task_db.query(DetectionScan).filter(DetectionScan.id == scan_id).first()
+            if stored_scan:
+                stored_scan.status = "failed"
+                stored_scan.policy_note = format_detection_error(e)
+                persist_scan(stored_scan)
+                try:
+                    task_db.commit()
+                except Exception:
+                    task_db.rollback()
+        finally:
+            task_db.close()
+            with LIVE_DETECTION_LOCK:
+                LIVE_DETECTION_JOBS.pop(scan_id, None)
+
+    thread = threading.Thread(
+        target=run_live_job,
+        args=(scan_id, target_url, payload.listen_host, payload.listen_port),
+        daemon=True,
+    )
+    with LIVE_DETECTION_LOCK:
+        LIVE_DETECTION_JOBS[scan_id] = {
+            "thread": thread,
+            "stop_event": stop_event,
+            "user_id": current_user.id,
+        }
+    thread.start()
+
+    return {
+        "message": "Live detection listener started",
+        "scan_id": scan_id,
+        "status": "listening",
+        "risk_score": 0,
+        "metrics": {
+            "mode": "live_log_stream",
+            "listen_host": payload.listen_host,
+            "listen_port": payload.listen_port,
+            "saved_log_path": effective_log_output_path,
+            "progress_message": f"Listening for VM logs on {payload.listen_host}:{payload.listen_port}",
+        },
+        "findings": [],
+    }
+
+
+@app.post("/detection/live/stop/{scan_id}")
+def stop_live_detection(
+    scan_id: int,
+    current_user: User = Depends(auth.get_current_user),
+    db: Session = Depends(get_db)
+):
+    scan = db.query(DetectionScan).filter(
+        DetectionScan.id == scan_id,
+        DetectionScan.user_id == current_user.id
+    ).first()
+    if not scan:
+        raise HTTPException(status_code=404, detail="Scan not found")
+
+    with LIVE_DETECTION_LOCK:
+        job = LIVE_DETECTION_JOBS.get(scan_id)
+
+    if not job:
+        return {"message": "No active live detection job for this scan", "status": scan.status}
+    if job.get("user_id") != current_user.id:
+        raise HTTPException(status_code=403, detail="Not allowed to stop this live detection job")
+
+    stop_event = job["stop_event"]
+    stop_event.set()
+    scan.policy_note = "Stop requested for live detection listener"
+    if scan.status not in {"completed", "failed", "stopped"}:
+        scan.status = "stopping"
+    db.commit()
+
+    return {"message": "Stop signal sent", "scan_id": scan_id, "status": scan.status}
+
 @app.get("/detection/history")
 def get_detection_history(current_user: User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
     scans = db.query(DetectionScan).filter(
@@ -1477,6 +1743,11 @@ def get_detection_history(current_user: User = Depends(auth.get_current_user), d
 
 @app.delete("/detection/history")
 def clear_detection_history(current_user: User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    with LIVE_DETECTION_LOCK:
+        for active_scan_id, job in list(LIVE_DETECTION_JOBS.items()):
+            if job.get("user_id") == current_user.id:
+                job["stop_event"].set()
+
     scans = db.query(DetectionScan).filter(
         DetectionScan.user_id == current_user.id
     ).all()
@@ -1489,7 +1760,7 @@ def clear_detection_history(current_user: User = Depends(auth.get_current_user),
     db.query(DetectionScan).filter(DetectionScan.id.in_(scan_ids)).delete(synchronize_session=False)
     db.commit()
 
-    return {"message": "Detection history cleared"}
+    return {"message": "Detection history cleared", "deleted_scan_count": len(scan_ids)}
 
 @app.get("/detection/findings/{scan_id}")
 def get_scan_findings(scan_id: int, current_user: User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
