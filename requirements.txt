@@ -1,0 +1,54 @@
+# --- WEB FRAMEWORK ---
+fastapi
+uvicorn[standard]
+pydantic
+email-validator
+
+# --- DATABASE ---
+sqlalchemy
+
+# --- AUTHENTICATION & SECURITY ---
+python-jose[cryptography]
+passlib[bcrypt]
+python-multipart
+
+# --- HTTP CLIENTS & NETWORKING ---
+httpx
+requests
+dnspython
+python-whois
+
+# --- AI & MACHINE LEARNING ---
+tensorflow
+scikit-learn
+numpy
+joblib
+
+# --- PDF GENERATION ---
+reportlab
+
+# --- EMAIL ---
+fastapi-mail
+
+# --- CONFIGURATION ---
+python-dotenv
+# detection
+torch
+torchvision
+torchaudio
+
+transformers
+peft
+
+numpy
+pandas
+scikit-learn
+accelerate
+
+onnx
+onnxruntime
+
+# For better compatibility (especially with newer Python)
+setuptools
+wheel
+
